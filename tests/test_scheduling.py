@@ -8,7 +8,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 
 from bot import db, i18n
-from bot.scheduler import roll_note, roll_recurring
+from bot.scheduler import roll_note, roll_recurring, select_pings
 from bot.scheduling import (
     EXPIRED_RETENTION,
     MONTHLY_OFFSETS,
@@ -461,10 +461,10 @@ class NotePingTests(unittest.TestCase):
         self.assertEqual(next_note_ping(prev, self.TZ, prev), prev + NOTE_INTERVAL)
 
     def test_quiet_hours_push_to_morning(self):
-        # 21:00 + 2h = 23:00 -> quiet hours -> 08:00 next day.
+        # 21:00 + 2h = 23:00 -> quiet hours -> 09:00 next day.
         prev = datetime(2026, 7, 9, 21, 0, tzinfo=UTC)
         self.assertEqual(next_note_ping(prev, self.TZ, prev),
-                         datetime(2026, 7, 10, 8, 0, tzinfo=UTC))
+                         datetime(2026, 7, 10, 9, 0, tzinfo=UTC))
 
     def test_catches_up_after_outage(self):
         # Host was off for two days: exactly one future nudge, no stacked backlog.
@@ -541,6 +541,47 @@ class PurgeExpiredTests(unittest.TestCase):
         self.assertIsNotNone(db.get_reminder(self.conn, rid))
 
 
+class SelectPingsTests(unittest.TestCase):
+    """Send-time quiet hours: overdue pings are held at night, not sent."""
+
+    @staticmethod
+    def _row(occurrence_id, reminder_id=1, tz="UTC"):
+        return {"occurrence_id": occurrence_id, "reminder_id": reminder_id, "timezone": tz}
+
+    def test_daytime_ping_is_sent(self):
+        rows = [self._row(1)]
+        now = datetime(2026, 7, 20, 13, 0, tzinfo=UTC)
+        self.assertEqual(select_pings(rows, now), (rows, []))
+
+    def test_night_ping_is_held(self):
+        rows = [self._row(1)]
+        for hour in (22, 23, 3, 8):
+            now = datetime(2026, 7, 20, hour, 30, tzinfo=UTC)
+            self.assertEqual(select_pings(rows, now), ([], []))
+
+    def test_held_ping_goes_out_at_nine(self):
+        rows = [self._row(1)]
+        now = datetime(2026, 7, 20, 9, 0, tzinfo=UTC)
+        self.assertEqual(select_pings(rows, now), (rows, []))
+
+    def test_quiet_hours_are_per_recipient(self):
+        # 20:00 UTC is 23:00 in Kyiv (held) and 16:00 in New York (sent).
+        kyiv = self._row(1, reminder_id=1, tz="Europe/Kyiv")
+        new_york = self._row(2, reminder_id=2, tz="America/New_York")
+        now = datetime(2026, 7, 20, 20, 0, tzinfo=UTC)
+        self.assertEqual(select_pings([kyiv, new_york], now), ([new_york], []))
+
+    def test_piled_up_pings_collapse_to_latest(self):
+        older, newer, other = self._row(1), self._row(2), self._row(3, reminder_id=2)
+        now = datetime(2026, 7, 20, 9, 0, tzinfo=UTC)
+        self.assertEqual(select_pings([older, newer, other], now), ([newer, other], [older]))
+
+    def test_unknown_timezone_is_not_held(self):
+        rows = [self._row(1, tz="Not/AZone")]
+        now = datetime(2026, 7, 20, 23, 0, tzinfo=UTC)
+        self.assertEqual(select_pings(rows, now), (rows, []))
+
+
 class QuietHoursTests(unittest.TestCase):
     # Use UTC so local time == the datetimes below.
     TZ = "UTC"
@@ -551,23 +592,23 @@ class QuietHoursTests(unittest.TestCase):
     def test_daytime_unchanged(self):
         self.assertEqual(shift_out_of_quiet_hours(self._at(13), self.TZ), self._at(13))
 
-    def test_eight_am_boundary_allowed(self):
-        self.assertEqual(shift_out_of_quiet_hours(self._at(8), self.TZ), self._at(8))
+    def test_nine_am_boundary_allowed(self):
+        self.assertEqual(shift_out_of_quiet_hours(self._at(9), self.TZ), self._at(9))
 
-    def test_before_eight_moves_to_eight_same_day(self):
-        self.assertEqual(shift_out_of_quiet_hours(self._at(1), self.TZ), self._at(8))
-        self.assertEqual(shift_out_of_quiet_hours(self._at(7, 59), self.TZ), self._at(8))
+    def test_before_nine_moves_to_nine_same_day(self):
+        self.assertEqual(shift_out_of_quiet_hours(self._at(1), self.TZ), self._at(9))
+        self.assertEqual(shift_out_of_quiet_hours(self._at(8, 59), self.TZ), self._at(9))
 
     def test_late_night_moves_to_next_morning(self):
-        self.assertEqual(shift_out_of_quiet_hours(self._at(22), self.TZ), self._at(8, day=21))
-        self.assertEqual(shift_out_of_quiet_hours(self._at(23, 30), self.TZ), self._at(8, day=21))
+        self.assertEqual(shift_out_of_quiet_hours(self._at(22), self.TZ), self._at(9, day=21))
+        self.assertEqual(shift_out_of_quiet_hours(self._at(23, 30), self.TZ), self._at(9, day=21))
 
     def test_morning_deadline_shifts_2h_ping(self):
-        # Due 20 Jul 09:00; -2h (07:00) is in quiet hours -> 08:00. -24h (19 Jul 09:00) ok.
-        due = self._at(9)
+        # Due 20 Jul 10:00; -2h (08:00) is in quiet hours -> 09:00. -24h (19 Jul 10:00) ok.
+        due = self._at(10)
         now = datetime(2026, 7, 18, 12, 0, tzinfo=UTC)
         fire_times = [fire for _, fire in plan_occurrences(due, now, self.TZ)]
-        self.assertEqual(fire_times, [self._at(9, day=19), self._at(8)])
+        self.assertEqual(fire_times, [self._at(10, day=19), self._at(9)])
 
     def test_daytime_deadline_not_shifted(self):
         # Due 20 Jul 13:00; -24h (19 Jul 13:00) and -2h (11:00) are both daytime.
@@ -577,10 +618,10 @@ class QuietHoursTests(unittest.TestCase):
         self.assertEqual(fire_times, [self._at(13, day=19), self._at(11)])
 
     def test_sorted_and_future_only(self):
-        due = self._at(9)
-        now = self._at(10, day=19)  # past the -24h ping, before the shifted -2h ping
+        due = self._at(10)
+        now = self._at(11, day=19)  # past the -24h ping, before the shifted -2h ping
         planned = plan_occurrences(due, now, self.TZ)
-        self.assertEqual([fire for _, fire in planned], [self._at(8)])
+        self.assertEqual([fire for _, fire in planned], [self._at(9)])
 
     def test_fallback_at_deadline_when_too_close(self):
         # Created 1h before a 13:00 deadline: both offsets are past -> at-due fallback.
@@ -591,11 +632,49 @@ class QuietHoursTests(unittest.TestCase):
 
     def test_fallback_respects_quiet_hours(self):
         # Created 22:00 for a 23:30 deadline: both offsets past, deadline is in quiet
-        # hours -> at-due fallback shifts to 08:00 next morning.
+        # hours -> at-due fallback shifts to 09:00 next morning.
         due = self._at(23, 30)
         now = self._at(22)
         planned = plan_occurrences(due, now, self.TZ)
-        self.assertEqual(planned, [("0", self._at(8, day=21))])
+        self.assertEqual(planned, [("0", self._at(9, day=21))])
+
+    def test_early_morning_deadline_pings_evening_before(self):
+        # Due 20 Jul 07:00; -2h (05:00) would wait until 09:00 — after the deadline —
+        # so it goes out at 21:00 the evening before. -24h (19 Jul 07:00) -> 09:00.
+        due = self._at(7)
+        now = datetime(2026, 7, 18, 12, 0, tzinfo=UTC)
+        planned = plan_occurrences(due, now, self.TZ)
+        self.assertEqual(planned, [("-24h", self._at(9, day=19)), ("-2h", self._at(21, day=19))])
+
+    def test_just_after_midnight_deadline_pings_evening_before(self):
+        # Due 20 Jul 00:30; -2h (19 Jul 22:30) -> 21:00 that same evening.
+        due = self._at(0, 30)
+        now = datetime(2026, 7, 18, 12, 0, tzinfo=UTC)
+        fire_times = [fire for _, fire in plan_occurrences(due, now, self.TZ)]
+        self.assertEqual(fire_times, [self._at(9, day=19), self._at(21, day=19)])
+
+    def test_nine_am_deadline_ping_not_at_deadline(self):
+        # Due 09:00; -2h (07:00) -> 09:00 would be the deadline itself -> evening before.
+        due = self._at(9)
+        now = datetime(2026, 7, 18, 12, 0, tzinfo=UTC)
+        fire_times = [fire for _, fire in plan_occurrences(due, now, self.TZ)]
+        self.assertEqual(fire_times, [self._at(9, day=19), self._at(21, day=19)])
+
+    def test_monthly_day_of_ping_stays_at_deadline(self):
+        due = self._at(9)
+        now = datetime(2026, 7, 17, 12, 0, tzinfo=UTC)
+        planned = plan_occurrences(due, now, self.TZ, MONTHLY_OFFSETS)
+        self.assertEqual(
+            planned,
+            [("-48h", self._at(9, day=18)), ("-24h", self._at(9, day=19)), ("0", self._at(9))],
+        )
+
+    def test_fallback_before_night_deadline_reads_coming_up(self):
+        # Created 20:30 for a 22:30 deadline: -2h is already past, the deadline is in
+        # quiet hours -> one ping at 21:00, labelled so it reads "coming up".
+        due = self._at(22, 30)
+        now = self._at(20, 30)
+        self.assertEqual(plan_occurrences(due, now, self.TZ), [("before", self._at(21))])
 
     def test_no_fallback_when_deadline_passed(self):
         due = self._at(13)

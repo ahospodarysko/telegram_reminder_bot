@@ -185,14 +185,23 @@ def compute_occurrences(
 # measured in the user's local time. Anything landing in the window is pushed to
 # QUIET_END that morning.
 QUIET_START = 22  # 22:00
-QUIET_END = 8     # 08:00
+QUIET_END = 9     # 09:00
+# A ping that can't wait for the morning (it would arrive at/after its deadline) is sent
+# the evening before instead, at this hour.
+EVENING_PING_HOUR = 21  # 21:00
+
+
+def is_quiet_time(moment_utc: datetime, tz_name: str) -> bool:
+    """True if ``moment_utc`` falls inside the user's local quiet window."""
+    hour = utc_to_local(moment_utc, tz_name).hour
+    return hour >= QUIET_START or hour < QUIET_END
 
 
 def shift_out_of_quiet_hours(fire_at_utc: datetime, tz_name: str) -> datetime:
-    """Move a fire time out of the user's 22:00–08:00 quiet window, to 08:00 local.
+    """Move a fire time out of the user's 22:00–09:00 quiet window, to 09:00 local.
 
-    A time at/after 22:00 moves to 08:00 the next morning; a time before 08:00 moves to
-    08:00 the same morning. Times already in the allowed window are returned unchanged.
+    A time at/after 22:00 moves to 09:00 the next morning; a time before 09:00 moves to
+    09:00 the same morning. Times already in the allowed window are returned unchanged.
     """
     local = utc_to_local(fire_at_utc, tz_name)
     if local.hour >= QUIET_START:
@@ -204,6 +213,31 @@ def shift_out_of_quiet_hours(fire_at_utc: datetime, tz_name: str) -> datetime:
     else:
         return fire_at_utc
     return target.astimezone(timezone.utc)
+
+
+def shift_before_deadline(
+    fire_at_utc: datetime, due_at_utc: datetime, tz_name: str, now_utc: datetime
+) -> datetime:
+    """Move a ping out of quiet hours without letting it slip past its deadline.
+
+    Normally a night-time ping waits for the morning (see
+    :func:`shift_out_of_quiet_hours`). But if the morning is already at/after the
+    deadline — e.g. the 05:00 ping for a 07:00 deadline — the ping would be useless, so
+    it is pulled *back* to :data:`EVENING_PING_HOUR` on the evening before that night.
+
+    If that evening has already passed too (the reminder was created at night for a
+    night-time deadline), there is no allowed slot before the deadline; the morning time
+    is returned so the user still gets a (late) notification rather than none.
+    """
+    morning = shift_out_of_quiet_hours(fire_at_utc, tz_name)
+    if morning == fire_at_utc or morning < due_at_utc:
+        return morning
+    local = utc_to_local(fire_at_utc, tz_name)
+    evening_day = local if local.hour >= QUIET_START else local - timedelta(days=1)
+    evening = evening_day.replace(
+        hour=EVENING_PING_HOUR, minute=0, second=0, microsecond=0
+    ).astimezone(timezone.utc)
+    return evening if evening > now_utc else morning
 
 
 def next_note_ping(prev_fire_utc: datetime, tz_name: str, now_utc: datetime) -> datetime:
@@ -228,15 +262,18 @@ def plan_occurrences(
     """Compute future pings, honoring quiet hours and de-duplicating collisions.
 
     Like :func:`compute_occurrences`, but each fire time is first shifted out of the
-    user's quiet hours (see :func:`shift_out_of_quiet_hours`). Two offsets that land in
-    the same night collapse to a single 08:00 ping; past pings are dropped. Results are
+    user's quiet hours: to 09:00, or — when 09:00 would be at/after the deadline — back
+    to 21:00 the evening before (see :func:`shift_before_deadline`). Two offsets that
+    land on the same slot collapse to a single ping; past pings are dropped. Results are
     sorted by fire time. ``offsets`` defaults to the one-shot :data:`OFFSETS`; monthly
     reminders pass :data:`MONTHLY_OFFSETS`.
 
     Fallback: if a reminder is created so close to the deadline that every offset ping is
     already in the past, a single at-deadline ping (label ``"0"``) is scheduled instead
-    (also quiet-hours adjusted), so a "too close" reminder still notifies. If even the
-    deadline has passed, the result is empty.
+    (also quiet-hours adjusted), so a "too close" reminder still notifies. When quiet
+    hours pull that ping to the evening before the deadline it is labelled ``"before"``,
+    so it reads "coming up" rather than "due now". If even the deadline has passed, the
+    result is empty.
 
     Returns:
         ``(offset_label, fire_at_utc)`` pairs, unique by fire time, soonest first.
@@ -244,16 +281,16 @@ def plan_occurrences(
     seen: set[datetime] = set()
     planned: list[tuple[str, datetime]] = []
     for label, delta in offsets:
-        fire_at = shift_out_of_quiet_hours(due_at_utc - delta, tz_name)
+        fire_at = shift_before_deadline(due_at_utc - delta, due_at_utc, tz_name, now_utc)
         if fire_at <= now_utc or fire_at in seen:
             continue
         seen.add(fire_at)
         planned.append((label, fire_at))
 
     if not planned:
-        fallback = shift_out_of_quiet_hours(due_at_utc, tz_name)
+        fallback = shift_before_deadline(due_at_utc, due_at_utc, tz_name, now_utc)
         if fallback > now_utc:
-            planned.append(("0", fallback))
+            planned.append(("0" if fallback >= due_at_utc else "before", fallback))
 
     planned.sort(key=lambda pair: pair[1])
     return planned
