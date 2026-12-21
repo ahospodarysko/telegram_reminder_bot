@@ -48,14 +48,16 @@ tap rather than type for almost everything.
 - **Auto-cleanup:** a one-time reminder whose deadline has passed stays in `/list` for
   **5 days** (with a note showing when it will disappear), then is deleted automatically.
   Weekly and monthly reminders are never auto-deleted — they repeat until stopped.
-- **Quiet hours:** no ping fires between **22:00 and 08:00** in the user's local time.
-  Any ping that would land in that window is pushed to 08:00 that morning (e.g. a 2h-ahead
-  ping for a 09:00 deadline moves from 07:00 to 08:00). Pings that collapse onto the same
-  time are de-duplicated.
+- **Quiet hours:** no ping fires between **22:00 and 09:00** in the user's local time.
+  Any ping that would land in that window is pushed to 09:00 that morning (e.g. a 2h-ahead
+  ping for a 10:00 deadline moves from 08:00 to 09:00). If 09:00 would be at or after the
+  deadline (e.g. the 05:00 ping for a 07:00 deadline), the ping goes out at 21:00 the
+  evening before instead. Pings that collapse onto the same time are de-duplicated.
 - **Restart-safe scheduling:** every ping is a row in an `occurrences` table with a
   `sent` flag. A loop runs each minute, fires any unsent ping whose time has passed,
   and marks it sent. A brief outage yields a *late* reminder, never a lost or duplicated
-  one — PostgreSQL is the source of truth, reloaded on startup.
+  one — PostgreSQL is the source of truth, reloaded on startup. A late ping that comes
+  due during the user's quiet hours is held and delivered at 09:00, not sent at night.
 
 ## Project layout
 

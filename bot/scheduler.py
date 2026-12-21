@@ -18,6 +18,7 @@ from . import db, i18n
 from .scheduling import (
     EXPIRED_RETENTION,
     MONTHLY_OFFSETS,
+    is_quiet_time,
     next_monthly_due,
     next_note_ping,
     next_weekly_due,
@@ -61,6 +62,38 @@ def roll_note(conn, reminder_id: int, due_at_utc_str: str, tz_name: str, now_utc
     return next_fire
 
 
+def _is_quiet_for(row, now_utc) -> bool:
+    """True if it is currently night (quiet hours) for the ping's recipient."""
+    try:
+        return is_quiet_time(now_utc, row["timezone"])
+    except ValueError:  # unknown stored timezone — don't hold the ping forever.
+        return False
+
+
+def select_pings(due_rows: list, now_utc) -> tuple[list, list]:
+    """Split the due occurrences into ``(to_send, superseded)``.
+
+    Pings are planned outside quiet hours, but one can still come due at night: the bot
+    was down when it should have fired, a send failed and is being retried, or the user
+    changed timezone after it was planned. Those are *held* — left unsent and in neither
+    list — so a later tick delivers them once the recipient's quiet hours end.
+
+    Holding can pile up several pings for one reminder (e.g. a note that kept rolling
+    overnight). Only the latest per reminder is sent; the earlier ones are returned as
+    ``superseded`` so the caller marks them sent without messaging the user twice.
+    """
+    latest: dict = {}
+    superseded: list = []
+    for row in due_rows:  # ordered by fire time, soonest first
+        if _is_quiet_for(row, now_utc):
+            continue
+        previous = latest.get(row["reminder_id"])
+        if previous is not None:
+            superseded.append(previous)
+        latest[row["reminder_id"]] = row
+    return list(latest.values()), superseded
+
+
 def _format_ping(row) -> str:
     """Build the localized message text for one due occurrence."""
     lang = i18n.normalize_lang(row["language"])
@@ -77,13 +110,17 @@ def _format_ping(row) -> str:
 async def tick(context: ContextTypes.DEFAULT_TYPE) -> None:
     """JobQueue callback: send every due, unsent ping and mark it sent.
 
+    Nothing is sent during a recipient's quiet hours — see :func:`select_pings`.
+
     Imports keyboards lazily to avoid a circular import with handlers at module load.
     """
     from .keyboards import reminder_actions
 
     conn = context.application.bot_data["db"]
     now = utcnow()
-    due = db.get_due_occurrences(conn, now)
+    due, superseded = select_pings(db.get_due_occurrences(conn, now), now)
+    for row in superseded:
+        db.mark_sent(conn, row["occurrence_id"])
     for row in due:
         lang = i18n.normalize_lang(row["language"])
         try:
