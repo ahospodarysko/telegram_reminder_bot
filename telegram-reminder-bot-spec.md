@@ -17,7 +17,7 @@ deadline that both offset pings are already in the past (see Section 3.3).
 Example: a reminder *"Doctor appointment"* due **21 Jun, 16:00** produces pings at
 20 Jun 16:00 and 21 Jun 14:00.
 
-Ping times are also shifted out of the user's **quiet hours** (22:00–08:00 local),
+Ping times are also shifted out of the user's **quiet hours** (22:00–09:00 local),
 so a reminder never wakes the user at night (see Section 3.6).
 
 The interface is **button-driven** where possible (see Section 6) and **bilingual**
@@ -109,14 +109,22 @@ time. This falls out of the data model rather than needing special handling:
   Cancel are inline-button only — they are not typed `/done`/`/cancel` commands.)
 
 ### 3.6 Quiet hours
-No ping fires between **22:00 (inclusive) and 08:00 (exclusive)** in the user's
+No ping fires between **22:00 (inclusive) and 09:00 (exclusive)** in the user's
 local time:
-- A fire time at/after 22:00 is moved to **08:00 the next morning**.
-- A fire time before 08:00 is moved to **08:00 the same morning**.
+- A fire time at/after 22:00 is moved to **09:00 the next morning**.
+- A fire time before 09:00 is moved to **09:00 the same morning**.
 - Times already inside the allowed window are left unchanged.
+- **Exception:** if 09:00 would be at/after the deadline (e.g. the 05:00 ping for a
+  07:00 deadline), the ping is moved **back to 21:00 the evening before** instead. If
+  that evening has already passed, it falls back to 09:00 (late rather than lost).
 
-Because both offsets can be shifted to the same 08:00, two pings that would land in
-the same night **collapse to a single 08:00 ping** (occurrences are de-duplicated by
+Quiet hours are also enforced **at send time**: a ping that comes due at night anyway
+(the bot was down, a send is being retried, or the timezone changed after planning) is
+held and delivered at 09:00. If several pings for one reminder pile up while held, only
+the latest is sent.
+
+Because both offsets can be shifted to the same 09:00, two pings that would land in
+the same night **collapse to a single 09:00 ping** (occurrences are de-duplicated by
 fire time). The too-close fallback ping (Section 3.3) is quiet-hours-adjusted too.
 
 ### 3.7 Languages
@@ -377,7 +385,7 @@ Long-polling means no inbound public endpoint is required.
    the confirmation echo.
 4. Polling scheduler that sends due pings (occurrences + `sent` flag).
 5. Add −24h / −2h offsets with past-offset skipping and the at-deadline fallback.
-6. Add quiet-hours shifting (22:00–08:00) and same-night collision de-duplication.
+6. Add quiet-hours shifting (22:00–09:00) and same-night collision de-duplication.
 7. `/list` with inline Done / Cancel buttons; `/timezone`; `/language` + i18n (en/uk).
 8. Restart-safety verification (occurrences + `sent` flag).
 9. Later: natural-language dates, recurring reminders, user-creatable lists/notes.
